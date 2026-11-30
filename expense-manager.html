@@ -2038,7 +2038,9 @@ function renderEmpty(root){
 
 /* ---------- render root ---------- */
 /* =====================================================================
-   YNAB — read-only sync of categories and actual spending.
+   YNAB — sync of categories and actual spending, and assigning a month's
+   ledger amounts to their linked YNAB categories (the only write, and only
+   when the user presses Assign and confirms).
 
    Uses the app's own data object, save(), render(), toast() and el().
    Storage:
@@ -2056,7 +2058,10 @@ const YNAB_TOK_KEY = "household-expense-manager-ynab-tok";
 const YNAB_API     = "https://api.ynab.com/v1";
 const YNAB_AUTH    = "https://app.ynab.com/oauth/authorize";
 
-let ynabTab = "categories";   // "categories" | "compare"
+let ynabTab = "categories";   // "categories" | "compare" | "assign"
+let ynabAssign = null;         // { ym, budgeted:{catId:milliunits} } read from YNAB for the assign view
+let ynabAssignPicks = null;   // catId -> bool, the user's ticks; null = defaults
+let ynabAssignMonth = null;   // 1..12 chosen in the assign view
 let ynabDiff = null;
 let ynabPicks = new Set();
 /* localCategoryId -> ynabCategoryId, chosen by hand for rows that name
@@ -2092,10 +2097,12 @@ function ynabToken(){
     return t;
   }catch(e){ return null; }
 }
-function ynabSetToken(tok, secs){
+function ynabSetToken(tok, secs, canWrite){
   ynabSet(ynabSS(), YNAB_TOK_KEY,
-    JSON.stringify({ accessToken:tok, expiresAt: Date.now() + secs*1000 - 30000 }));
+    JSON.stringify({ accessToken:tok, expiresAt: Date.now() + secs*1000 - 30000, write: !!canWrite }));
 }
+/* Tokens from before assigning existed were granted read-only. */
+function ynabCanWrite(){ const t = ynabToken(); return !!(t && t.write); }
 
 /* ---------- auth ---------- */
 function ynabRedirectUri(){ return location.origin + location.pathname; }
@@ -2106,7 +2113,7 @@ function ynabConnect(clientId){
   location.assign(YNAB_AUTH
     + "?client_id="    + encodeURIComponent(clientId)
     + "&redirect_uri=" + encodeURIComponent(ynabRedirectUri())
-    + "&response_type=token&scope=read-only"
+    + "&response_type=token"   /* full access: needed to assign budgets */
     + "&state="        + encodeURIComponent(state));
 }
 
@@ -2125,7 +2132,7 @@ function ynabCaptureRedirect(){
   const tok = p.get("access_token");
   if(!tok) return "denied";
   const secs = parseInt(p.get("expires_in") || "7200", 10);
-  ynabSetToken(tok, isFinite(secs) ? secs : 7200);
+  ynabSetToken(tok, isFinite(secs) ? secs : 7200, true);
   return "ok";
 }
 
@@ -2141,7 +2148,7 @@ function ynabDescribe(status, body){
     case "401":   return ["Your YNAB session has expired or was revoked. Connect again.","auth"];
     case "403.1": return ["That YNAB subscription has lapsed, so the API will not return data.","subscription"];
     case "403.2": return ["That YNAB trial has expired, so the API will not return data.","subscription"];
-    case "403.3": return ["This token is read-only and the request tried to change the plan. Nothing was changed.","scope"];
+    case "403.3": return ["This YNAB connection is read-only, so nothing was changed. Connect again to allow assigning.","scope"];
     case "403.4": return ["YNAB refused the request for exceeding a data limit. Try fewer months at once.","limit"];
     case "404.1": return ["That API address does not exist. Check the plan id.","not-found"];
     case "404.2": return ["No plan with that id. Pick the plan again.","not-found"];
@@ -2155,12 +2162,15 @@ function ynabDescribe(status, body){
   return ["YNAB returned an unexpected response (" + status + ").","unknown"];
 }
 
-async function ynabApi(path){
+async function ynabApi(path, method, payload){
   const t = ynabToken();
   if(!t) throw ynabErr("Not connected to YNAB.","auth");
   let res;
+  const opts = { headers:{ Authorization:"Bearer " + t.accessToken } };
+  if(method){ opts.method = method; }
+  if(payload !== undefined){ opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(payload); }
   try{
-    res = await fetch(YNAB_API + path, { headers:{ Authorization:"Bearer " + t.accessToken } });
+    res = await fetch(YNAB_API + path, opts);
   }catch(e){
     throw ynabErr("Could not reach YNAB. Check your network connection.","network");
   }
@@ -2370,7 +2380,7 @@ function renderYnab(root){
   for(const w of ynabWarnings()) wrap.append(el("p",{class:"ynab-warn"}, w));
   if(ynabError){
     const box = el("div",{class:"ynab-err"}, el("p",{}, ynabError.message));
-    if(ynabError.kind === "auth" && cfg.clientId)
+    if((ynabError.kind === "auth" || ynabError.kind === "scope") && cfg.clientId)
       box.append(el("button",{class:"primary", onclick:()=>ynabConnect(cfg.clientId)},"Connect again"));
     if(ynabError.kind === "not-found")
       box.append(el("button",{onclick:()=>{ const c=ynabCfg(); c.planId=""; ynabSaveCfg(c); ynabError=null; render(); }},"Pick another plan"));
@@ -2382,13 +2392,15 @@ function renderYnab(root){
   wrap.append(el("div",{class:"ynab-bar"},
     el("div",{class:"ynab-seg"},
       el("button",{class: ynabTab==="categories"?"on":"", onclick:()=>{ynabTab="categories"; render();}},"Categories"),
-      el("button",{class: ynabTab==="compare"?"on":"", onclick:()=>{ynabTab="compare"; render();}},"Planned vs actual")),
+      el("button",{class: ynabTab==="compare"?"on":"", onclick:()=>{ynabTab="compare"; render();}},"Planned vs actual"),
+      el("button",{class: ynabTab==="assign"?"on":"", onclick:()=>{ynabTab="assign"; render();}},"Assign budgets")),
     el("span",{class:"ynab-flex"}),
     el("span",{class:"ynab-chip"}, cfg.planName || "Connected"),
-    el("span",{class:"ynab-chip"}, "read-only · " +
+    el("span",{class:"ynab-chip"}, (ynabCanWrite() ? "" : "read-only · ") +
       Math.max(0,Math.round((ynabToken().expiresAt-Date.now())/60000)) + " min left")));
 
   if(ynabTab === "categories") ynabCategoriesView(wrap, cfg);
+  else if(ynabTab === "assign") ynabAssignView(wrap, cfg);
   else ynabCompareView(wrap, cfg);
 
   wrap.append(el("p",{class:"ynab-attr"},
@@ -2405,7 +2417,8 @@ function ynabWarnings(){
 
 function ynabSetup(wrap, cfg){
   wrap.append(el("p",{class:"ynab-lead"},
-    "Read your YNAB categories and spending. Read-only — nothing here can change your budget."));
+    "Read your YNAB categories and spending, and assign a month's amounts to them. "
+    + "Nothing changes in YNAB until you press Assign and confirm."));
 
   const step = (n,title,...kids) => el("div",{class:"ynab-step"},
     el("span",{class:"ynab-n"},String(n)), el("div",{}, el("h3",{},title), ...kids));
@@ -2585,6 +2598,137 @@ function ynabCompareView(wrap, cfg){
     "Positive means YNAB spending ran above the ledger. A dot means the two agree."
     + (rows.some(r=>r.memberCount>1) ? " Where several ledger rows share one YNAB category, their planned amounts are added together and compared once." : "")
     + (anyProjected ? " Months filled forward by a repeat are shown in grey and left out of the year total — those are projections, not plans." : "")));
+}
+
+/* ---------- assign budgets ---------- */
+/* What each linked YNAB category should have assigned for month m: the household
+   amount of every row linked to it, added together. Card items count under their
+   own categories; statement rows are not linked (their "Other on …" remainder has
+   no YNAB category), matching the planned-vs-actual view. Amounts in milliunits. */
+function ynabAssignPlan(yr, m, cats){
+  const by = new Map();
+  for(const c of (yr.categories||[])){
+    if(!c.ynabCategoryId || c.kind === "statement" || c.archived) continue;
+    const v = c.amounts ? c.amounts[m] : undefined;
+    if(typeof v !== "number") continue;
+    if(!by.has(c.ynabCategoryId)) by.set(c.ynabCategoryId, { id:c.ynabCategoryId, planned:0, rows:[], projected:false });
+    const r = by.get(c.ynabCategoryId);
+    r.planned += Math.round(v*1000);
+    r.rows.push(c.name);
+    if(isProjected(c, m)) r.projected = true;
+  }
+  const out = [...by.values()];
+  out.forEach(r=>{
+    const yc = cats ? cats[r.id] : null;
+    r.name = yc && yc.name ? yc.name : r.rows[0];
+  });
+  return out;
+}
+/* Ticked by default: differs from YNAB, not negative, and not a month filled
+   forward by repeat (that's a guess, not a plan). */
+function ynabAssignDefault(r, current){
+  return current !== r.planned && r.planned >= 0 && !r.projected;
+}
+function ynabAssignYm(m){ return curYear + "-" + String(m).padStart(2,"0"); }
+function ynabAssignDefaultMonth(){
+  const now = new Date();
+  return String(now.getFullYear()) === String(curYear) ? now.getMonth()+1 : 1;
+}
+
+async function ynabReadAssigned(cfg, ym){
+  const d = await ynabApi("/plans/" + encodeURIComponent(cfg.planId) + "/months/" + ym + "-01");
+  const budgeted = {};
+  for(const c of ((d.month && d.month.categories) || [])) budgeted[c.id] = c.budgeted || 0;
+  ynabAssign = { ym, budgeted };
+  ynabAssignPicks = null;
+}
+
+function ynabAssignView(wrap, cfg){
+  if(!ynabAssignMonth) ynabAssignMonth = ynabAssignDefaultMonth();
+  const m = ynabAssignMonth, ym = ynabAssignYm(m);
+  const sel = el("select",{class:"ynab-pick-sel"});
+  MONTHS.forEach((name,i)=>{ const o = el("option",{value:String(i+1)}, name + " " + curYear); if(i+1===m) o.selected = true; sel.append(o); });
+  sel.addEventListener("change",()=>{ ynabAssignMonth = Number(sel.value); ynabAssign = null; render(); });
+  wrap.append(el("div",{class:"ynab-row ynab-act"},
+    el("span",{class:"ynab-dim"},"Assign in " + (cfg.planName || "YNAB") + " for"), sel,
+    el("span",{class:"ynab-flex"}),
+    el("button",{onclick:()=>ynabGuard("Reading what is assigned…", async ()=>{ await ynabReadAssigned(ynabCfg(), ym); })},
+      ynabAssign && ynabAssign.ym === ym ? "Read again" : "Read assigned amounts")));
+
+  if(!ynabCanWrite()){
+    wrap.append(el("p",{class:"ynab-warn"},
+      "This connection was made read-only. Connect again once to allow assigning.",
+      " ", el("button",{onclick:()=>ynabConnect(cfg.clientId)},"Connect again")));
+  }
+
+  const rows = ynabAssignPlan(data.years[curYear], m, cfg.cats);
+  if(!rows.length){
+    wrap.append(el("p",{class:"ynab-dim"},
+      "No linked rows have an amount for " + MONTHS[m-1] + ". Link categories first on the Categories tab."));
+    return;
+  }
+  if(!ynabAssign || ynabAssign.ym !== ym){
+    wrap.append(el("p",{class:"ynab-dim"},
+      rows.length + " linked categories have amounts for " + MONTHS[m-1] + ". Read what YNAB has assigned to compare before assigning."));
+    return;
+  }
+
+  const t = el("table",{class:"ynab-tbl"});
+  t.append(el("thead",{}, el("tr",{}, el("th",{},""), el("th",{},"YNAB category"),
+    el("th",{class:"r"},"From the ledger"), el("th",{class:"r"},"Assigned now"))));
+  const tb = el("tbody",{});
+  rows.forEach(r=>{
+    const cur = ynabAssign.budgeted[r.id] || 0, same = cur === r.planned;
+    const picked = ynabAssignPicks && ynabAssignPicks.has(r.id) ? ynabAssignPicks.get(r.id) : ynabAssignDefault(r, cur);
+    const cb = el("input",{type:"checkbox"});
+    cb.checked = picked && !same; cb.disabled = same;
+    cb.addEventListener("change",()=>{ if(!ynabAssignPicks) ynabAssignPicks = new Map(); ynabAssignPicks.set(r.id, cb.checked); });
+    const nm = el("td",{class:"nm"}, r.name);
+    if(r.rows.length > 1 || r.rows[0] !== r.name) nm.append(el("span",{class:"ynab-hint"}, r.rows.join(" + ")));
+    if(r.projected) nm.append(el("span",{class:"ynab-hint"},"Filled forward by repeat, so a guess"));
+    if(r.planned < 0) nm.append(el("span",{class:"ynab-hint"},"Negative amount"));
+    tb.append(el("tr",{class: same ? "ynab-dim" : ""}, el("td",{}, cb), nm,
+      el("td",{class:"r num"}, (r.planned<0?"−":"") + money(r.planned/1000)),
+      el("td",{class:"r num"}, (same?"✓ ":"") + (cur<0?"−":"") + money(cur/1000))));
+  });
+  t.append(tb);
+  wrap.append(el("div",{class:"ynab-scroll"}, t));
+  wrap.append(el("p",{class:"ynab-key"},
+    "Ticked categories get the ledger's household amount for " + MONTHS[m-1] + ", replacing what is assigned in YNAB now. "
+    + "Rows linked to the same YNAB category are added together. A card statement's un-itemized remainder has no YNAB category, so it is not assigned."));
+  wrap.append(el("div",{class:"ynab-row ynab-apply"}, el("span",{class:"ynab-flex"}),
+    el("button",{class:"primary", onclick:()=>ynabApplyAssign(rows, m)},"Assign in YNAB")));
+}
+
+function ynabApplyAssign(rows, m){
+  const cfg = ynabCfg(), ym = ynabAssignYm(m);
+  if(!ynabAssign || ynabAssign.ym !== ym) return;
+  const todo = rows.filter(r=>{
+    const cur = ynabAssign.budgeted[r.id] || 0;
+    if(cur === r.planned) return false;
+    return ynabAssignPicks && ynabAssignPicks.has(r.id) ? ynabAssignPicks.get(r.id) : ynabAssignDefault(r, cur);
+  });
+  if(!todo.length){ toast("Nothing ticked to assign."); return; }
+  if(!confirm("Set the assigned amount for " + todo.length + (todo.length===1?" category":" categories")
+     + " in " + (cfg.planName || "YNAB") + " for " + MONTHS[m-1] + " " + curYear + "? This replaces what is assigned there now.")) return;
+  return ynabGuard("Assigning…", async ()=>{
+    let done = 0;
+    try{
+      for(const r of todo){
+        ynabBusy = "Assigning " + (done+1) + " of " + todo.length; render();
+        await ynabApi("/plans/" + encodeURIComponent(cfg.planId) + "/months/" + ym + "-01/categories/" + encodeURIComponent(r.id),
+                      "PATCH", { category:{ budgeted: r.planned } });
+        ynabAssign.budgeted[r.id] = r.planned;
+        done++;
+      }
+    }catch(e){
+      if(done) e.message += " " + done + (done===1?" category was":" categories were") + " assigned before that.";
+      throw e;
+    }finally{
+      ynabAssignPicks = null;
+    }
+    toast("Assigned " + done + (done===1?" category":" categories") + " in YNAB.");
+  });
 }
 
 /* ---------- actions ---------- */

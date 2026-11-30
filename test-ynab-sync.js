@@ -79,7 +79,7 @@ console.log("\nSetup");
   const {d}=boot(); await tick(); goToYnab(d);
   const t=d.querySelector("#main").textContent;
   ok("YNAB tab renders setup", /Create an OAuth application/.test(t));
-  ok("says read-only", /nothing here can change your budget/i.test(t));
+  ok("says nothing changes until Assign", /nothing changes in ynab until you press assign/i.test(t));
   eq("shows the exact redirect uri", d.querySelector(".ynab-uri").textContent,
      "https://jjdiaz9.github.io/keplinger-lake-expenses/");
   ok("warns off the client secret", /Client Secret is not needed/.test(t));
