@@ -15,6 +15,11 @@ plus a year total. Type a number, it saves. Each expense can be split evenly,
 assigned to one person, or divided by custom percentages, shown as a small
 colour bar on the row.
 
+**Starting a new year** — the **+** beside the year tabs copies the previous
+year's expense list and can bring in its December amounts. Only expenses marked
+"Same amount every month" are filled, dimmed as projections until you type over
+them; everything else starts blank.
+
 **Credit card statements without double-counting** — mark an expense as "part
 of" a card statement and it becomes an itemized line under it. The statement's
 un-itemized balance appears as a computed "Other on …" row. Only the statement

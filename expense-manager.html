@@ -301,7 +301,7 @@ tr.owedrow td{font-size:12px;color:var(--muted);background:#FAFBFA}
     <h1><span class="wave">≈</span> <span id="appTitle">Household Expenses</span></h1>
     <span class="rule"></span>
     <div class="yeartabs" id="yearTabs"></div>
-    <button class="ghost" id="btnAddYear" title="Start a new year using this year's categories" aria-label="Add year">+</button>
+    <button class="ghost" id="btnAddYear" title="Start a new year from last year's expense list" aria-label="Add year">+</button>
     <div class="people-chips" id="peopleChips"></div>
     <div class="spacer"></div>
     <div class="viewtabs" id="viewTabs">
@@ -1236,6 +1236,90 @@ function renderSummary(root){
   root.append(panel);
 }
 
+/* ---------- new year ---------- */
+// December amounts worth starting a new year from: steady expenses only. A
+// one-off December bill would be a misleading January.
+function decemberCarry(c){
+  const v = c.repeat && !c.archived && c.amounts ? c.amounts[12] : null;
+  return typeof v==="number" ? v : null;
+}
+// The list comes from the year just before the new one, whichever tab is open;
+// with a gap in the years, fall back to the open tab (and carry no amounts).
+function newYearSource(y){
+  const prev = String(Number(y)-1);
+  return data.years[prev] ? {year:prev, adjacent:true} : {year:curYear, adjacent:false};
+}
+function createYear(y, copyList, bringDecember){
+  const src = newYearSource(y);
+  const ny = newYearObj();
+  let carried = 0;
+  if(copyList) ny.categories = data.years[src.year].categories.map(c=>{
+    const n = {...JSON.parse(JSON.stringify(c)), amounts:{}};
+    delete n.projected;                       // flags belong to the old amounts
+    const v = bringDecember && src.adjacent ? decemberCarry(c) : null;
+    if(v!=null){ fillForward(n, 0, v); carried++; }   // 0 = January onward
+    return n;
+  });
+  data.years[y] = ny; curYear = y;
+  save(); renderHeader(); render();
+  return carried;
+}
+function openNewYearModal(){
+  const root = $("#modalRoot");
+  const close = ()=> root.innerHTML="";
+  const overlay = el("div",{class:"overlay", onclick:e=>{ if(e.target===overlay) close(); }});
+  const modal = el("div",{class:"modal", role:"dialog","aria-modal":"true","aria-label":"Start a new year"});
+  modal.append(el("h2",{},"Start a new year"));
+
+  const yearIn = el("input",{type:"text",inputmode:"numeric",id:"newYearIn",
+    value:String(Math.max(...Object.keys(data.years).map(Number))+1),
+    oninput:()=>refresh(), onkeydown:e=>{ if(e.key==="Enter") submit(); }});
+  modal.append(el("div",{class:"field"}, el("label",{for:"newYearIn"},"Year"), yearIn));
+
+  const mkCheck = (id)=>{
+    const cb = el("input",{type:"checkbox",id,onchange:()=>refresh()}); cb.checked = true;
+    const text = el("span"), hint = el("div",{class:"hint"});
+    modal.append(el("div",{class:"field"},
+      el("label",{style:"display:flex;align-items:center;gap:6px;font-weight:normal"}, cb, text), hint));
+    return {cb, text, hint};
+  };
+  const list = mkCheck("newYearList"), dec = mkCheck("newYearDec");
+
+  const go = el("button",{class:"primary",onclick:()=>submit()});
+  modal.append(el("div",{class:"modalfoot"}, el("span",{class:"spacer"}), el("button",{onclick:close},"Cancel"), go));
+
+  const typedYear = ()=>{ const y = yearIn.value.trim(); return /^[1-9]\d{3}$/.test(y) ? y : null; };
+  const refresh = ()=>{
+    const y = typedYear(), exists = !!(y && data.years[y]);
+    go.disabled = !y;
+    go.textContent = !y ? "Create" : exists ? "Open "+y : "Create "+y;
+    const src = y ? newYearSource(y) : {year:curYear, adjacent:false};
+    const cats = data.years[src.year].categories;
+    const n = src.adjacent ? cats.filter(c=>decemberCarry(c)!=null).length : 0;
+    list.cb.disabled = !y || exists;
+    list.text.textContent = "Copy the expense list from "+src.year;
+    list.hint.textContent = exists ? y+" already exists."
+      : cats.length+" expense"+(cats.length===1?"":"s")+", with their splits and settings.";
+    dec.cb.disabled = list.cb.disabled || !list.cb.checked || !n;
+    const prev = y ? String(Number(y)-1) : "last year";
+    dec.text.textContent = "Bring in December amounts from "+prev;
+    dec.hint.textContent = !y || exists ? ""
+      : !src.adjacent ? "There is no "+prev+" to bring amounts from."
+      : !n ? "No expense marked “Same amount every month” has a December "+prev+" amount."
+      : n+" expense"+(n===1?"":"s")+" marked “Same amount every month” will fill January–December, dimmed until you type over them. The rest start blank.";
+  };
+  const submit = ()=>{
+    const y = typedYear(); if(!y) return;
+    close();
+    if(data.years[y]){ curYear=y; save(true); renderHeader(); render(); return; }
+    const carried = createYear(y, list.cb.checked, dec.cb.checked && !dec.cb.disabled);
+    toast("Started "+y+(carried ? " — "+carried+" December amount"+(carried===1?"":"s")+" brought in." : "."));
+  };
+  refresh();
+  overlay.append(modal); root.append(overlay);
+  yearIn.focus(); yearIn.select();
+}
+
 /* ---------- years ---------- */
 function yearStats(y){
   const yr = data.years[y] || {};
@@ -1314,7 +1398,7 @@ function openSettings(){
         onclick:()=>{ if(deleteYear(y)){ close(); openSettings(); } }},"Delete")));
   });
   modal.append(el("div",{class:"hint",style:"margin:8px 0 0"},
-    "Use “+” next to the year tabs to start a new year — it can copy this year's expense list without the amounts."));
+    "Use “+” next to the year tabs to start a new year — it can copy last year's expense list and bring in December amounts for expenses marked “Same amount every month”."));
 
   /* ----- sync section ----- */
   modal.append(el("hr",{class:"divider"}));
@@ -2821,15 +2905,7 @@ document.addEventListener("visibilitychange", ()=>{
 $("#btnSettings").addEventListener("click",()=>{ if(!data){ toast("Import or start data first."); return;} openSettings(); });
 $("#btnAddYear").addEventListener("click",()=>{
   if(!data){ toast("Import or start data first."); return; }
-  const guess = String(Math.max(...Object.keys(data.years).map(Number), new Date().getFullYear())+ (Object.keys(data.years).length?1:0));
-  const y = prompt("New year:", guess); if(!y) return;
-  if(data.years[y]){ curYear=y; render(); return; }
-  const src = data.years[curYear];
-  const ny = newYearObj();
-  if(src && confirm("Copy this year's expense list (without amounts) into "+y+"?")){
-    ny.categories = src.categories.map(c=>({...JSON.parse(JSON.stringify(c)), amounts:{}}));
-  }
-  data.years[y]=ny; curYear=y; save(); render();
+  openNewYearModal();
 });
 
 load();
